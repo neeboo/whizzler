@@ -891,6 +891,19 @@ struct ParsedObject {
     const_data_sects: Vec<ObjConstDataSect>,
 }
 
+// A __DATA,__const table may point at read-only bytes even when the
+// instructions do not. Account for those bytes on both patch paths.
+fn required_data(objects: &[ParsedObject], placed: impl Iterator<Item = (usize, usize)>) -> (Vec<bool>, Vec<bool>) {
+    let mut bytes = vec![false; objects.len()];
+    let mut tables = vec![false; objects.len()];
+    for (obj, func) in placed {
+        let f = &objects[obj].funcs[func];
+        bytes[obj] |= f.uses_local_rodata || f.uses_local_const_data;
+        tables[obj] |= f.uses_local_const_data;
+    }
+    (bytes, tables)
+}
+
 fn is_rodata_section(segname: &str, sectname: &str) -> bool {
     segname == "__TEXT"
         && matches!(
@@ -2717,16 +2730,8 @@ fn try_patch_mmap_in_place(
         let mut code_cursor = 0usize;
         let mut rodata_offsets: Vec<FxHashMap<usize, usize>> =
             vec![FxHashMap::default(); parsed_objs.len()];
-        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
-        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
-        for t in &placed {
-            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_rodata {
-                needed_rodata[t.obj_idx] = true;
-            }
-            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_const_data {
-                needed_const_data[t.obj_idx] = true;
-            }
-        }
+        let (needed_rodata, needed_const_data) =
+            required_data(parsed_objs, placed.iter().map(|t| (t.obj_idx, t.func_idx)));
         let any_const_data = needed_const_data.iter().any(|&n| n);
         for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
@@ -3288,18 +3293,8 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
             vec![FxHashMap::default(); parsed_objs.len()];
         let mut const_data_offsets: Vec<FxHashMap<usize, usize>> =
             vec![FxHashMap::default(); parsed_objs.len()];
-        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
-        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
-        for t in &placed {
-            let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
-            if func.uses_local_rodata {
-                needed_rodata[t.obj_idx] = true;
-            }
-            if func.uses_local_const_data {
-                needed_const_data[t.obj_idx] = true;
-                needed_rodata[t.obj_idx] = true;
-            }
-        }
+        let (needed_rodata, needed_const_data) =
+            required_data(&parsed_objs, placed.iter().map(|t| (t.obj_idx, t.func_idx)));
         for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
@@ -3773,28 +3768,29 @@ mod tests {
         assert!(prepare_patchable_base(&bin, &prep).unwrap());
         let prep_len = std::fs::metadata(&prep).unwrap().len();
 
-        std::fs::write(
-            &helper_c,
-            "const char* msg(void) { return \"v2-mmap-incremental-codesign-verified\"; }\n",
-        )
-        .unwrap();
-        run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
-
-        std::fs::copy(&prep, &patched).unwrap();
-        let outcome = patch_macho_arm64_with_roots(&patched, &[helper_o.as_path()], &["msg"]).unwrap();
-        match outcome {
-            PatchOutcome::Patched(r) => {
-                assert_eq!(r.functions_trampolined, 1);
-                assert!(r.code_signature_updated);
+        // Also exercise an indirect reference from __DATA,__const with no
+        // direct instruction relocation to the replacement string.
+        for (indirect, body) in [
+            (false, "return \"v2-mmap-incremental-codesign-verified\";"),
+            (true, "static const char* const t[2] = {\"other\", \"via-table\"}; volatile int i = 1; return t[i];"),
+        ] {
+            std::fs::write(&helper_c, format!("const char* msg(void) {{ {body} }}\n")).unwrap();
+            run_ok(Command::new("cc").args(["-O0", "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+            if indirect {
+                let obj = parse_object_file(&std::fs::read(&helper_o).unwrap()).unwrap();
+                assert!(obj.funcs.iter().all(|f| !f.uses_local_rodata));
+                assert!(obj.funcs.iter().any(|f| f.uses_local_const_data));
             }
-            PatchOutcome::Fallback(reason) => panic!("expected mmap Patched, got Fallback: {reason}"),
+            std::fs::copy(&prep, &patched).unwrap();
+            let outcome = patch_macho_arm64_with_roots(&patched, &[helper_o.as_path()], &["msg"]).unwrap();
+            let PatchOutcome::Patched(r) = outcome else { panic!("expected mmap Patched, got {outcome:?}") };
+            assert_eq!(r.functions_trampolined, 1);
+            assert!(r.code_signature_updated);
+            assert_eq!(std::fs::metadata(&patched).unwrap().len(), prep_len);
+            run_ok(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&patched));
+            let expected = if indirect { "via-table" } else { "v2-mmap-incremental-codesign-verified" };
+            assert_eq!(run_ok(&mut Command::new(&patched)).trim(), expected);
         }
-        assert_eq!(std::fs::metadata(&patched).unwrap().len(), prep_len);
-        run_ok(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&patched));
-        assert_eq!(
-            run_ok(&mut Command::new(&patched)).trim(),
-            "v2-mmap-incremental-codesign-verified"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
