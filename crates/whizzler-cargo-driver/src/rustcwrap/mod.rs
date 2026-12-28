@@ -128,7 +128,22 @@ pub fn run(args: Vec<OsString>) -> RunCode {
             return RunCode(run_verbatim(&split.programs, &split.rest));
         }
     }
-    RunCode(drive_unit(&split, &line, &handoff, &env))
+    let Some((mut shared, private)) = crate::hotedit::shared::SharedOutput::prepare(&line, &env) else {
+        return RunCode(drive_unit(&split, &line, &handoff, &env, None));
+    };
+    split.rest = private.words.iter().map(OsString::from).collect();
+    let mut pending = Ok(());
+    let mut relay = |message: &[u8]| {
+        if pending.is_ok() {
+            pending = shared.on_diagnostic(message);
+        }
+    };
+    let code = drive_unit(&split, &private, &handoff, &env, Some(&mut relay));
+    if code == 0 && let Err(e) = pending.and_then(|()| shared.finish()) {
+        Voice::for_stderr().error(&format!("failed to publish shared Cargo output: {e}"), None);
+        return RunCode(1);
+    }
+    RunCode(code)
 }
 
 /// True when `line` is a metadata-only / check-only `build.rs` `$RUSTC` probe (no `link`
@@ -337,8 +352,10 @@ fn run_compile(
     env: &ConductorEnv,
     keep: bool,
     active_units: usize,
+    tap: Option<compile::StderrTap<'_>>,
 ) -> (CompileVerdict, bool) {
     let mut relay = DiagRelay::new(keep);
+    relay.on_line = tap;
     let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, job.line, active_units);
     let poolable = job.plugin_unit
         && job.programs.len() == 1
@@ -451,7 +468,7 @@ fn run_compile(
     (spawn_compiler(&line, env, &mut relay, None), false)
 }
 
-fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &ConductorEnv) -> i32 {
+fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &ConductorEnv, tap: Option<compile::StderrTap<'_>>) -> i32 {
     let voice = Voice::for_stderr();
     let cwd = std::env::current_dir().unwrap_or_default();
     let rustc = split.programs.last().cloned().unwrap_or_default();
@@ -577,6 +594,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                         .as_ref()
                         .map(|(path, text)| postunit::settle_depinfo(&job, path, text));
                     let mut relay = DiagRelay::new(false);
+                    relay.on_line = tap;
                     for piece in restored.stderr.split_inclusive(|b| *b == b'\n') {
                         relay.stderr_line(piece);
                     }
@@ -609,7 +627,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         seat.pass_to_child(&mut child_env);
     }
     let started = SystemTime::now();
-    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit, active_units);
+    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit, active_units, tap);
     drop(seat);
     drop(active_guard);
     say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));

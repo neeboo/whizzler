@@ -336,7 +336,13 @@ fn survey_rlibs_and_deltas(line: &LinkLine) -> (Vec<LinkedRlib>, Vec<LiveDelta>)
     let mut rlibs: Vec<LinkedRlib> =
         line.rlibs.iter().map(|r| LinkedRlib { path: image::absolute(r), stamp: image::rlib_identity(r) }).collect();
     rlibs.sort_by(|a, b| a.path.cmp(&b.path));
-    let deltas = line.rlibs.iter().filter_map(|r| live_delta(r).map(|(obj, roots)| (image::absolute(r), obj, roots))).collect();
+    // Shared archives are full Cargo products. Their sibling directories
+    // never own this checkout's deltas and must never be cleaned by the linker.
+    let deltas = if knob_on(names::SHARED_CARGO) {
+        Vec::new()
+    } else {
+        line.rlibs.iter().filter_map(|r| live_delta(r).map(|(obj, roots)| (image::absolute(r), obj, roots))).collect()
+    };
     (rlibs, deltas)
 }
 
@@ -471,7 +477,15 @@ fn link_cold(
     };
     let record = SpliceTicket {
         output: output.to_path_buf(),
-        rlibs: rlibs.iter().map(|r| r.path.clone()).filter(|p| under_shelf(p)).collect(),
+        rlibs: rlibs.iter().filter_map(|r| {
+            if under_shelf(&r.path) {
+                Some(r.path.clone())
+            } else if output.starts_with(shelf.join(crate::hotedit::shared::PRIVATE_ROOT)) {
+                crate::hotedit::shared::private_rlib(&shelf, &r.path)
+            } else {
+                None
+            }
+        }).collect(),
         prev_bin: dir.snap.clone(),
         prep_bin: Some(dir.prepared.clone()),
         target: resolve_ticket_target(line, output),

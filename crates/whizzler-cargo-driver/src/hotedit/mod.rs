@@ -9,6 +9,9 @@
 //! each executable with every pending delta, so each patch carries all changes since
 //! the base. Any doubt means Cargo builds normally.
 
+mod gather;
+pub(crate) mod shared;
+use gather::gather_state_with;
 pub mod leaf;
 pub mod modweb;
 pub mod recipe;
@@ -154,6 +157,9 @@ struct TrackedUnit {
 /// fast edit works.
 fn tracked_unit(args: &[String], cwd: &Path, env: &ConductorEnv) -> Option<TrackedUnit> {
     let line = read_rustc_line(args.to_vec())?;
+    if flag_is_on(env.get(names::SHARED_CARGO)) && !shared::private_unit(&line, env) {
+        return None;
+    }
     if line.is_setup_script() || line.makes_macro_lib() || line.opt_level().is_some_and(|o| o != "0") || line.asks_only() {
         return None;
     }
@@ -202,15 +208,21 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
     if !ask.changed_files.is_empty() {
         return shaped;
     }
-    if ask.env.text(names::DELTA) == Some("0") {
+    if ask.env.text(names::DELTA) == Some("0")
+        || (flag_is_on(ask.env.get(names::SHARED_CARGO)) && ask.env.get(names::TREE_SHARED).is_none())
+    {
         shaped.delta_rlib = None;
         return shaped;
+    }
+    if ask.env.get(names::TREE_SHARED).is_some() {
+        // Never inherit the Direct route's guess of an external rlib.
+        shaped.delta_rlib = None;
     }
     let Some(unit) = tracked_unit(ask.args, ask.cwd, ask.env) else { return shaped };
     let incremental = unit.line.incremental();
     let cold = (ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some()) && !incremental;
     if !unit.exe {
-        if cold || incremental {
+        if cold || incremental || ask.env.get(names::TREE_SHARED).is_some() {
             let missing_base_copy = sidecar(&unit.artifact, "whizzler-abi").is_file()
                 && !unit.artifact.is_file()
                 && (!sidecar(&unit.artifact, "whizzler-base-rlib").is_file()
@@ -314,7 +326,7 @@ fn recipe_changed_and_check(recipe: &Recipe, args: &[String], env: &ConductorEnv
         let web = module_web_of(recipe);
         if moved.iter().any(|path| {
             let macro_hash = recipe.macro_hashes.get(path).copied();
-            web.as_ref().is_none_or(|w| w.diffable_with_baseline(path, macro_hash).is_err())
+            web.as_ref().is_none_or(|w| w.diffable_with_guards(path, macro_hash, env.get(names::TREE_SHARED).is_some()).is_err())
         }) {
             return Err(());
         }
@@ -429,14 +441,15 @@ fn source_stamp_from_meta(
     Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
 }
 
-/// Computes `(SourceStamp, macro_definitions_digest)` for `record_baseline`.
-/// `.rs` inputs are read once into memory so SHA-256 and `modweb::macro_definitions_digest`
+/// Computes the source stamp and structural guards for `record_baseline`.
+/// `.rs` inputs are read once into memory so SHA-256 and `modweb::guarded_digest`
 /// share the same bytes (matching raw-byte hashing even for non-UTF-8 `.rs` files).
 /// Non-`.rs` inputs keep `source_stamp_from_meta` and its in-process memo fast-path.
-fn source_stamp_and_macro_digest(
+fn source_stamp_and_guarded_digest(
     path: &Path,
     meta: &std::fs::Metadata,
     modified: SystemTime,
+    guard_async: bool,
 ) -> Option<(SourceStamp, Option<u64>)> {
     if !path.extension().is_some_and(|e| e == "rs") {
         let stamp = source_stamp_from_meta(path, meta, modified, None)?;
@@ -450,7 +463,7 @@ fn source_stamp_and_macro_digest(
             let content_hash = Some(hasher.finish());
             let macro_digest = std::str::from_utf8(&bytes)
                 .ok()
-                .and_then(|src| modweb::macro_definitions_digest(src).ok().flatten());
+                .and_then(|src| modweb::guarded_digest(src, guard_async).ok().flatten());
             (content_hash, macro_digest)
         }
         Err(_) => (None, None),
@@ -483,7 +496,7 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
         if modified > started {
             return None;
         }
-        let (stamp, macro_digest) = source_stamp_and_macro_digest(&path, &meta, modified)?;
+        let (stamp, macro_digest) = source_stamp_and_guarded_digest(&path, &meta, modified, facts.env.get(names::TREE_SHARED).is_some())?;
         if let Some(digest) = macro_digest {
             macro_hashes.insert(path.clone(), digest);
         }
@@ -796,6 +809,7 @@ pub fn note_build(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
 /// spawn fails.
 pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
     if cfg!(test)
+        || plan.env.get(names::TREE_SHARED).is_some()
         || flag_is_on(plan.env.get(names::REPLAY_SYNC))
         || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
         || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref())
@@ -1049,157 +1063,6 @@ fn gather_state(ctx: &Ctx, plan: &BuildPlan, shape: String, listing: &[u8], star
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
     let recipes = Recipe::read_all(&delta_dir);
     gather_state_with(ctx, plan, shape, listing, started, &recipes, None)
-}
-
-/// The hot-state of a listed build, or `None` when any part cannot be pinned down.
-fn gather_state_with(
-    ctx: &Ctx,
-    plan: &BuildPlan,
-    shape: String,
-    listing: &[u8],
-    started: SystemTime,
-    recipes: &[Recipe],
-    precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
-) -> Option<HotState> {
-    use whizzler_depot::UnitRole;
-    let tree_top = plan.env.present_value(names::TREE_TOP).map(PathBuf::from)?;
-    let handed = plan.env.pairs();
-    let frozen = whizzler_depot::frozen_roots(&handed);
-    let yard = canonical_or_same(&plan.yard);
-    let outside = |p: &Path| {
-        if p.starts_with(&plan.yard) || p.starts_with(&yard) || frozen.iter().any(|f| p.starts_with(f)) {
-            return true;
-        }
-        let canonical = canonical_or_same(p);
-        canonical.starts_with(&plan.yard) || canonical.starts_with(&yard) || frozen.iter().any(|f| canonical.starts_with(f))
-    };
-    let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let recorded_bins = SpliceTicket::read_all(&delta_dir);
-    let mut sources: Vec<(PathBuf, Option<SourceStamp>)> = Vec::new();
-    let mut index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
-    let mut gears = Vec::new();
-    let mut manifests = std::collections::BTreeSet::new();
-    let allow_harnesses = matches!(plan.subcommand.as_str(), "test" | "t") && is_no_run_test_build(&plan.cargo_words);
-    for unit in whizzler_depot::listed_units(listing) {
-        if !unit.local {
-            continue;
-        }
-        manifests.insert(unit.package_dir.join("Cargo.toml"));
-        let role = match unit.role {
-            UnitRole::Lib => GearRole::Lib,
-            UnitRole::Bin | UnitRole::Example => GearRole::Bin,
-            UnitRole::Harness if allow_harnesses => GearRole::Bin,
-            // A harness in a plain `build`: its relink needs Cargo.
-            UnitRole::Harness => return None,
-            _ => GearRole::Fixed,
-        };
-        let outputs = match role {
-            GearRole::Bin => vec![unit.executable.clone()?],
-            _ => unit.filenames.clone(),
-        };
-        let dep_info = match unit.dep_info.as_deref() {
-            Some(path) => path,
-            None if role == GearRole::Bin => {
-                let exe = unit.executable.as_deref()?;
-                recipes
-                    .iter()
-                    .find(|r| {
-                        r.exe
-                            && r.setup_print == plan.setup_print
-                            && recorded_bins.iter().any(|b| {
-                                b.setup == plan.setup_print
-                                    && paths_match(&b.output, &r.rlib)
-                                    && uplift_path(b).is_some_and(|u| paths_match(&u, exe))
-                            })
-                    })
-                    .or_else(|| recipes.iter().find(|r| r.exe && r.setup_print == plan.setup_print && paths_match(&r.rlib, exe)))
-                    .and_then(|r| r.depinfo.as_deref())?
-            }
-            None => return None,
-        };
-        let mut inputs = Vec::new();
-        for given in whizzler_depot::dep_info_inputs(dep_info).ok()? {
-            let path = tree_top.join(&given);
-            if outside(&path) {
-                continue;
-            }
-            let at = match index.get(&path) {
-                Some(&at) => at,
-                None => {
-                    // Single metadata lookup checks both mid-build modification (mtime OR ctime)
-                    // and SourceStamp so same-size, same-mtime edits racing the build fail closed.
-                    let meta = std::fs::metadata(&path).ok()?;
-                    let modified = meta.modified().ok()?;
-                    if meta_changed_at_or_after(&meta, started) {
-                        return None;
-                    }
-                    let stamp = source_stamp_from_meta(&path, &meta, modified, None);
-                    let at = sources.len();
-                    sources.push((path.clone(), stamp));
-                    index.insert(path, at);
-                    at
-                }
-            };
-            inputs.push(at);
-        }
-        inputs.sort_unstable();
-        inputs.dedup();
-        gears.push(HotGear { role, name: unit.name, outputs, inputs });
-    }
-    let mut pinned: Vec<PathBuf> = vec![tree_top.join("Cargo.lock")];
-    pinned.extend(manifests);
-    let mut open_packages = Vec::new();
-    let mut open_scripts = Vec::new();
-    let (watches, feeds) = whizzler_depot::ScriptWatch::collect_with_feeds(listing, &tree_top, &plan.yard, &frozen).ok()?;
-    for watch in watches {
-        match watch.watched {
-            Some(paths) => pinned.extend(paths),
-            None if !outside(&watch.package_dir) => {
-                if let Some(script) = read_open_script_receipt(&watch.package_dir, &watch.out_dir) {
-                    let build_rs = watch.package_dir.join("build.rs");
-                    if build_rs.is_file() {
-                        pinned.push(build_rs);
-                    }
-                    open_scripts.push(script);
-                }
-                open_packages.push(watch.package_dir);
-            }
-            None => {}
-        }
-    }
-    if let Ok(feeds) = feeds {
-        pinned.extend(feeds);
-    }
-    pinned.sort();
-    pinned.dedup();
-    let env_seen = match precomputed_env_names {
-        Some(names) => names
-            .iter()
-            .map(|n| (n.clone(), plan.env.text(n).map(str::to_string)))
-            .collect(),
-        None => whizzler_depot::build_env_names(&plan.shelf)
-            .ok()?
-            .into_iter()
-            .map(|n| {
-                let value = plan.env.text(&n).map(str::to_string);
-                (n, value)
-            })
-            .collect(),
-    };
-    Some(HotState {
-        shape,
-        cwd: ctx.cwd.clone(),
-        cargo_words: words_without_jobs(&plan.cargo_words),
-        sources,
-        pinned: pinned.into_iter().map(|p| {
-            let stamp = SourceStamp::of(&p);
-            (p, stamp)
-        }).collect(),
-        gears,
-        open_packages,
-        open_scripts,
-        env_seen,
-    })
 }
 
 fn read_open_script_receipt(package_dir: &Path, out_dir: &Path) -> Option<state::OpenScript> {
@@ -1707,9 +1570,12 @@ fn validate_hot_state(
     if let Some(changed) = state.first_pinned_change() {
         return miss(format!("{} changed", shown(ctx, changed)));
     }
+    if plan.env.get(names::TREE_SHARED).is_some() && !shared::binaries_match(plan, state) {
+        return miss("a shared build's executable was replaced".to_string());
+    }
     // Every variable the build read (`env!`, `rerun-if-env-changed`) must be as it was.
     for (name, then) in &state.env_seen {
-        if plan.env.text(name) != then.as_deref() {
+        if !gather::env_matches(plan, name, then.as_deref()) {
             return miss(format!("environment variable {name} changed"));
         }
     }
@@ -1755,7 +1621,7 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
 
 fn preflight_from_validated_state(
     ctx: &Ctx,
-    _plan: &BuildPlan,
+    plan: &BuildPlan,
     delta_dir: &Path,
     route: PatchRoute,
     state: &HotState,
@@ -1888,8 +1754,10 @@ fn preflight_from_validated_state(
                 // Only module files the plugin diffs may skip a full compile.
                 let web = web.get_or_insert_with(|| module_web_of(&recipe));
                 let macro_hash = recipe.macro_hashes.get(path).copied();
-                match web.as_ref().map_or(Err(NotDiffable::NotAModule), |w| w.diffable_with_baseline(path, macro_hash)) {
+                let shared = plan.env.get(names::TREE_SHARED).is_some();
+                match web.as_ref().map_or(Err(NotDiffable::NotAModule), |w| w.diffable_with_guards(path, macro_hash, shared)) {
                     Ok(()) => files.push(path.clone()),
+                    Err(NotDiffable::DefinesMacros) if shared => return miss(format!("macro or async function changed in {}", shown(ctx, path))),
                     Err(NotDiffable::DefinesMacros) => return miss(format!("{} changed and defines macros", shown(ctx, path))),
                     Err(NotDiffable::Included) => {
                         return miss(format!("{} changed and is read by an include macro in {}", shown(ctx, path), recipe.krate));
@@ -2496,7 +2364,7 @@ pub fn capture_refresh_candidate(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> O
     if state.first_pinned_change().is_some() {
         return None;
     }
-    if state.env_seen.iter().any(|(name, then)| plan.env.text(name) != then.as_deref()) {
+    if state.env_seen.iter().any(|(name, then)| !gather::env_matches(plan, name, then.as_deref())) {
         return None;
     }
     let changed = state.changed_sources_in(&delta_dir);
@@ -2524,7 +2392,7 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
     if state.first_pinned_change().is_some() {
         return false;
     }
-    if state.env_seen.iter().any(|(name, then)| plan.env.text(name) != then.as_deref()) {
+    if state.env_seen.iter().any(|(name, then)| !gather::env_matches(plan, name, then.as_deref())) {
         return false;
     }
     for (path, stamp) in &mut state.sources {
@@ -2742,6 +2610,10 @@ pub fn try_in_cargo_exe_splice(
     knobs: &Knobs,
     sink: &mut dyn DiagSink,
 ) -> Option<(PathBuf, PoolVerdict)> {
+    // A Cargo invocation must always populate its content key with a full build.
+    if flag_is_on(ask.env.get(names::SHARED_CARGO)) {
+        return None;
+    }
     let ready = prepare_in_cargo_exe_splice(ask, knobs)?;
     let kept_depinfo = ready
         .depinfo

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::codec::{SeenInput, SeenPrint};
 use super::inputs::{matches_volatile_git, print_of_with_seed, volatile_git_paths, StatSeed};
-use crate::fsguard::{lexical_normalise, open_unfollowed, read_capped};
+use crate::fsguard::{anchor_walk, lexical_normalise, open_unfollowed, read_capped};
 
 const SCRIPT_EXECUTED_REASON: &str = "build-script-executed";
 /// Where Cargo keeps a build script's stdout, next to its `out` directory: `output`
@@ -286,7 +286,56 @@ fn path_text(path: &Path) -> Result<String, String> {
 /// their package id) Cargo reported in `listing`.
 type ListedScripts = (HashMap<String, PathBuf>, BTreeSet<(String, PathBuf, PathBuf)>);
 
-fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
+/// Shared Cargo nests OUT_DIR below the unit, but keeps the script's receipts
+/// in the unit's run directory. Only accept a matching receipt in the configured
+/// Cargo home. Never search ancestors for an arbitrary stdout file.
+fn shared_script_output(out_dir: &Path, frozen: &[PathBuf]) -> Result<PathBuf, String> {
+    let invalid = || format!("{} is not a shared Cargo script directory", out_dir.display());
+    // frozen_roots lists the configured registry before its canonical aliases.
+    // A symlinked registry must not grant access to its destination's siblings.
+    let home = frozen.iter().find(|p| p.ends_with("registry")).and_then(|p| p.parent()).ok_or_else(invalid)?;
+    let canonical;
+    let home = if out_dir.starts_with(home) {
+        home
+    } else {
+        canonical = std::fs::canonicalize(home).map_err(|_| invalid())?;
+        &canonical
+    };
+    let rel = out_dir.strip_prefix(home).map_err(|_| invalid())?;
+    let parts = rel.iter().map(|part| part.to_str().unwrap_or_default()).collect::<Vec<_>>();
+    let ["targets", namespace, "debug" | "release", "build", _, hash, "build", "script", "out"] = parts.as_slice() else {
+        return Err(invalid());
+    };
+    let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let project = namespace.rsplit_once('-').is_some_and(|(name, id)| !name.is_empty() && hex(id, 8));
+    if (*namespace != "shared-deps" && !project) || !hex(hash, 16) {
+        return Err(invalid());
+    }
+    let run = rel.ancestors().nth(3).ok_or_else(invalid)?.join("run");
+    for dir in [rel, &run] {
+        if !anchor_walk(home, dir, false).map_err(|e| e.to_string())? {
+            return Err(format!("{} does not exist", home.join(dir).display()));
+        }
+    }
+    let run = home.join(run);
+    let root = run.join("root-output");
+    let stdout = run.join("stdout");
+    for path in [&root, &stdout] {
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+    }
+    let expected = path_text(out_dir)?;
+    let bytes = open_unfollowed(&root)
+        .and_then(|mut f| read_capped(&mut f, expected.len() as u64))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    if bytes != expected.as_bytes() {
+        return Err(format!("{} does not match OUT_DIR", root.display()));
+    }
+    Ok(stdout)
+}
+
+fn scripts_in_listing(listing: &[u8], shared_roots: Option<&[PathBuf]>) -> Result<ListedScripts, String> {
     let manifest_finder = memchr::memmem::Finder::new(b"manifest_path");
     let script_finder = memchr::memmem::Finder::new(SCRIPT_EXECUTED_REASON.as_bytes());
     let mut packages: HashMap<String, PathBuf> = HashMap::new();
@@ -309,11 +358,15 @@ fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
             let out_dir = message.get("out_dir").and_then(Value::as_str).ok_or("a build script reported no out_dir")?;
             let out_dir_path = PathBuf::from(out_dir);
             let unit = out_dir_path.parent().ok_or("a build script's out_dir has no parent")?;
-            let output = SCRIPT_OUTPUT_SPOTS
-                .iter()
-                .map(|spot| unit.join(spot))
-                .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-                .unwrap_or_else(|| unit.join(SCRIPT_OUTPUT_SPOTS[0]));
+            let output = if let Some(roots) = shared_roots && out_dir_path.ends_with("build/script/out") {
+                shared_script_output(&out_dir_path, roots)?
+            } else {
+                SCRIPT_OUTPUT_SPOTS
+                    .iter()
+                    .map(|spot| unit.join(spot))
+                    .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+                    .unwrap_or_else(|| unit.join(SCRIPT_OUTPUT_SPOTS[0]))
+            };
             scripts.insert((id, output, out_dir_path));
         }
     }
@@ -322,8 +375,8 @@ fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
 
 type ParsedScripts = (HashMap<String, PathBuf>, Vec<(String, PathBuf, PathBuf, ScriptAsks)>);
 
-fn parse_listed_scripts(listing: &[u8]) -> Result<ParsedScripts, String> {
-    let (packages, scripts) = scripts_in_listing(listing)?;
+fn parse_listed_scripts(listing: &[u8], shared_roots: Option<&[PathBuf]>) -> Result<ParsedScripts, String> {
+    let (packages, scripts) = scripts_in_listing(listing, shared_roots)?;
     let mut parsed = Vec::with_capacity(scripts.len());
     for (id, output, out_dir) in scripts {
         let asks = read_script_file(&output)?;
@@ -365,12 +418,34 @@ impl ScriptWatch {
         yard: &Path,
         skip_roots: &[PathBuf],
     ) -> Result<ScriptWatchesWithFeeds, String> {
-        let (packages, parsed) = parse_listed_scripts(listing)?;
+        let (packages, parsed) = parse_listed_scripts(listing, None)?;
         let watches = watches_from_parsed(&packages, &parsed)?;
         let scope = FeedScope::new(tree_top, yard, skip_roots);
         let feeds = feed_paths_from_parsed(&packages, &parsed, &scope)
             .map(|paths| paths.into_iter().collect());
         Ok((watches, feeds))
+    }
+
+    /// Opt-in fast-edit collector. Supply the roots returned by `frozen_roots`.
+    /// Pin shared receipts too, and fail the collection if any feed is unresolved.
+    /// Whole-tree recording still requires its own complete profile scan.
+    pub fn collect_with_shared_feeds(
+        listing: &[u8],
+        tree_top: &Path,
+        yard: &Path,
+        skip_roots: &[PathBuf],
+    ) -> Result<ScriptWatchesWithFeeds, String> {
+        let (packages, parsed) = parse_listed_scripts(listing, Some(skip_roots))?;
+        let watches = watches_from_parsed(&packages, &parsed)?;
+        let scope = FeedScope::new(tree_top, yard, skip_roots);
+        let mut feeds = feed_paths_from_parsed(&packages, &parsed, &scope)?;
+        for (_, output, out_dir, _) in &parsed {
+            if out_dir.ends_with("build/script/out") {
+                feeds.insert(output.clone());
+                feeds.insert(output.with_file_name("root-output"));
+            }
+        }
+        Ok((watches, Ok(feeds.into_iter().collect())))
     }
 }
 
@@ -413,7 +488,7 @@ fn watches_from_parsed(
 
 /// Every executed build script of `listing` with what Cargo watches for it.
 pub fn script_watches(listing: &[u8]) -> Result<Vec<ScriptWatch>, String> {
-    let (packages, parsed) = parse_listed_scripts(listing)?;
+    let (packages, parsed) = parse_listed_scripts(listing, None)?;
     watches_from_parsed(&packages, &parsed)
 }
 
@@ -508,7 +583,7 @@ fn feed_paths_from_parsed(
 
 /// Discovers and validates outside feed paths named by build scripts without hashing them.
 pub(crate) fn collect_script_feed_paths(listing: &[u8], scope: &FeedScope<'_>) -> Result<BTreeSet<PathBuf>, String> {
-    let (packages, parsed) = parse_listed_scripts(listing)?;
+    let (packages, parsed) = parse_listed_scripts(listing, None)?;
     feed_paths_from_parsed(&packages, &parsed, scope)
 }
 
@@ -685,6 +760,87 @@ mod tests {
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].path, root.join("bs.bin").to_str().unwrap());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_script_receipts_are_opt_in_bound_to_out_dir_and_pinned() {
+        let root = scratch("shared-watches");
+        let tree = root.join("tree");
+        let yard = tree.join("target");
+        let home = root.join("cargo");
+        let frozen = [home.join("registry"), home.join("git")];
+        let external = root.join("native.h");
+        std::fs::write(&external, "v1").unwrap();
+        for namespace in ["shared-deps", "my-probe-a4fcdbd2"] {
+            let unit = home.join("targets").join(namespace).join("debug/build/app/99527ba0c2e58b3b");
+            let out = unit.join("build/script/out");
+            let run = unit.join("run");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(&run).unwrap();
+            let stdout = run.join("stdout");
+            let receipt = run.join("root-output");
+            let directives = format!("cargo::rerun-if-env-changed=GEAR\ncargo:rerun-if-changed={}\n", external.display());
+            std::fs::write(&stdout, &directives).unwrap();
+            std::fs::write(&receipt, out.to_str().unwrap()).unwrap();
+            let messages = listing(&tree, &out);
+            let collect = || ScriptWatch::collect_with_shared_feeds(&messages, &tree, &yard, &frozen);
+            let (watches, feeds) = collect().unwrap();
+            assert_eq!(watches[0].out_dir, out);
+            assert_eq!(watches[0].env_names, ["GEAR"]);
+            assert_eq!(watches[0].watched, Some(vec![external.clone()]));
+            let want = BTreeSet::from([external.clone(), stdout.clone(), receipt.clone()]);
+            assert_eq!(feeds.unwrap().into_iter().collect::<BTreeSet<_>>(), want);
+            assert!(ScriptWatch::collect_with_feeds(&messages, &tree, &yard, &frozen).is_err());
+            assert!(script_feeds(&messages, &FeedScope::new(&tree, &yard, &frozen)).is_err());
+            assert!(ScriptWatch::collect_with_shared_feeds(&messages, &tree, &yard, &[]).is_err());
+            let other = root.join("other-cargo");
+            std::fs::create_dir_all(&other).unwrap();
+            let aliases = [other.join("registry"), other.join("git"), home.join("registry")];
+            assert!(ScriptWatch::collect_with_shared_feeds(&messages, &tree, &yard, &aliases).is_err());
+            std::fs::write(&receipt, "stale").unwrap();
+            assert!(collect().is_err());
+            std::fs::remove_file(&receipt).unwrap();
+            assert!(collect().is_err());
+            std::fs::write(&receipt, out.to_str().unwrap()).unwrap();
+            std::fs::write(&stdout, format!("cargo:rerun-if-changed={}\n", root.join("missing.h").display())).unwrap();
+            assert!(collect().is_err(), "unresolved feeds must veto shared collection");
+            std::fs::write(unit.join("build/script/output"), "cargo:rerun-if-env-changed=WRONG").unwrap();
+            std::fs::remove_file(&stdout).unwrap();
+            assert!(collect().is_err(), "missing stdout cannot fall back to a different layout");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&external, &stdout).unwrap();
+                assert!(collect().is_err());
+                std::fs::remove_file(&stdout).unwrap();
+                std::fs::write(&stdout, &directives).unwrap();
+                std::fs::rename(&run, unit.join("other")).unwrap();
+                std::os::unix::fs::symlink("other", &run).unwrap();
+                assert!(collect().is_err(), "cannot cross a symlinked run directory");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_script_rejects_unrelated_ancestor_stdout_even_with_matching_receipt() {
+        let root = scratch("shared-wrong-dir");
+        let home = root.join("cargo");
+        let frozen = [home.join("registry")];
+        for unit in [
+            "targets/shared-deps/debug/build/app/not-a-hash",
+            "targets/other/debug/build/app/99527ba0c2e58b3b",
+            "targets/shared-deps/debug/deps/app/99527ba0c2e58b3b",
+            "elsewhere/shared-deps/debug/build/app/99527ba0c2e58b3b",
+        ] {
+            let dir = home.join(unit);
+            let out = dir.join("build/script/out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(dir.join("run")).unwrap();
+            std::fs::write(dir.join("run/root-output"), out.to_str().unwrap()).unwrap();
+            std::fs::write(dir.join("run/stdout"), "cargo::rerun-if-env-changed=WRONG").unwrap();
+            assert!(shared_script_output(&out, &frozen).is_err(), "{unit}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

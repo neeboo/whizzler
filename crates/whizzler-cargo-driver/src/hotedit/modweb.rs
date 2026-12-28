@@ -221,14 +221,39 @@ fn feed_delim_group(gs: &[(Grain, usize)], start: usize, hash: &mut u64) -> Opti
 /// - `Err(())`: malformed or unbalanced macro syntax (fail closed).
 #[allow(clippy::result_unit_err)]
 pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
-    if !src.contains("macro") {
+    guarded_digest(src, false)
+}
+
+/// The v2 ABI fingerprint includes coroutine bodies. When a shared build
+/// changes one, go straight to Cargo instead of paying for a speculative
+/// pruned compile, its retry and the inevitable full compile. This filter
+/// can only skip a delta. The compiler still checks every attempted delta.
+pub(super) fn guarded_digest(src: &str, guard_async: bool) -> Result<Option<u64>, ()> {
+    if !src.contains("macro") && !(guard_async && src.contains("async")) {
         return Ok(None);
     }
     let gs = grains(src);
     let mut hash = FNV_OFFSET;
-    let mut found_macro = false;
+    let mut found = false;
     let mut i = 0usize;
     while i < gs.len() {
+        if guard_async && matches!(&gs[i].0, Grain::Word(w) if w == "async")
+            && matches!(gs.get(i + 1), Some((Grain::Word(w), _)) if w == "fn")
+        {
+            found = true;
+            fnv_feed(&mut hash, b"async-fn");
+            while let Some((token, depth)) = gs.get(i) {
+                if matches!(token, Grain::Mark('{' | ';')) {
+                    break;
+                }
+                feed_grain(&mut hash, token, *depth);
+                i += 1;
+            }
+            if matches!(gs.get(i), Some((Grain::Mark('{'), _))) {
+                i = feed_delim_group(&gs, i, &mut hash).ok_or(())?;
+            }
+            continue;
+        }
         // Track `#[macro_export]` / `#[macro_use]` / `#![macro_use]` attributes so
         // toggling macro visibility or export scope always changes the digest.
         if matches!(gs[i].0, Grain::Mark('#')) {
@@ -253,7 +278,7 @@ pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
         if matches!(&gs[i].0, Grain::Word(w) if w == "macro_rules")
             && matches!(gs.get(i + 1), Some((Grain::Mark('!'), _)))
         {
-            found_macro = true;
+            found = true;
             fnv_feed(&mut hash, b"macro_rules");
             feed_grain(&mut hash, &gs[i].0, gs[i].1);
             feed_grain(&mut hash, &gs[i + 1].0, gs[i + 1].1);
@@ -271,7 +296,7 @@ pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
         if matches!(&gs[i].0, Grain::Word(w) if w == "macro")
             && matches!(gs.get(i + 1), Some((Grain::Word(_), _)))
         {
-            found_macro = true;
+            found = true;
             fnv_feed(&mut hash, b"macro_decl");
             feed_grain(&mut hash, &gs[i].0, gs[i].1);
             feed_grain(&mut hash, &gs[i + 1].0, gs[i + 1].1);
@@ -285,7 +310,7 @@ pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
         }
         i += 1;
     }
-    if found_macro { Ok(Some(hash)) } else { Ok(None) }
+    Ok(found.then_some(hash))
 }
 
 /// The tag of the baseline input record. Version 2 ends in a sealing trailer:
@@ -380,6 +405,10 @@ impl ModuleWeb {
     /// untouched `macro_rules!` / `macro` definitions allow edits elsewhere in the file
     /// to fast-patch, while adding, removing, or modifying any macro definition fails closed.
     pub fn diffable_with_baseline(&self, file: &Path, baseline_macro_hash: Option<u64>) -> Result<(), NotDiffable> {
+        self.diffable_with_guards(file, baseline_macro_hash, false)
+    }
+
+    pub(super) fn diffable_with_guards(&self, file: &Path, baseline: Option<u64>, guard_async: bool) -> Result<(), NotDiffable> {
         let key = settled(file);
         if self.included.contains(&key) {
             return Err(NotDiffable::Included);
@@ -388,9 +417,8 @@ impl ModuleWeb {
             return Err(NotDiffable::NotAModule);
         }
         let Ok(src) = std::fs::read_to_string(file) else { return Err(NotDiffable::NotAModule) };
-        match macro_definitions_digest(&src) {
-            Ok(None) if baseline_macro_hash.is_none() => Ok(()),
-            Ok(Some(cur)) if baseline_macro_hash == Some(cur) => Ok(()),
+        match guarded_digest(&src, guard_async) {
+            Ok(cur) if cur == baseline => Ok(()),
             _ => Err(NotDiffable::DefinesMacros),
         }
     }
@@ -408,6 +436,19 @@ fn settled(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_build_skips_changed_coroutines_but_allows_nearby_sync_edits() {
+        let src = r#"pub async fn health() -> &'static str { if true { "A" } else { "B" } }
+                     fn nearby() -> u8 { 1 }"#;
+        let hash = guarded_digest(src, true).unwrap();
+        assert!(hash.is_some());
+        assert_eq!(macro_definitions_digest(src).unwrap(), None);
+        assert_eq!(guarded_digest(&src.replace('1', "2"), true).unwrap(), hash);
+        assert_ne!(guarded_digest(&src.replace('A', "C"), true).unwrap(), hash);
+        assert_ne!(guarded_digest(&src.replace("async ", ""), true).unwrap(), hash);
+        assert!(guarded_digest("trait T { async fn run(); }", true).is_ok());
+    }
 
     #[test]
     fn modweb_reads_the_plugin_record_and_refuses_doubt() {

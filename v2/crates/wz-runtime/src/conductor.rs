@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn registry_has_unique_names_and_zero_internal_prefix() {
-        assert_eq!(env_registry::REGISTRY.len(), 92);
+        assert_eq!(env_registry::REGISTRY.len(), 93);
         for (i, a) in env_registry::REGISTRY.iter().enumerate() {
             assert!(
                 !a.name.starts_with("__WHIZZLER_"),
@@ -200,6 +200,11 @@ mod tests {
         assert_eq!(home.class, EnvClass::DriverOnly);
         assert_eq!(home.readers, ds);
         assert!(home.lto_cache_safe);
+
+        let shared = env_registry::lookup("WHIZZLER_SHARED_CARGO").expect("shared-Cargo opt-in present");
+        assert_eq!(shared.class, EnvClass::DriverOnly);
+        assert_eq!(shared.readers, Readers::DRIVER);
+        assert!(shared.lto_cache_safe);
 
         let opt = env_registry::lookup("WHIZZLER_OPT_LEVEL").expect("WHIZZLER_OPT_LEVEL present");
         assert_eq!(opt.class, EnvClass::AffectsCodegen);

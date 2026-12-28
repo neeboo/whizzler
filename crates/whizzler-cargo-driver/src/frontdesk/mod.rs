@@ -1032,6 +1032,19 @@ impl BuildErrand<'_> {
             env.set(names::TREE_TOP, top);
         }
         env.set(names::TREE_YARD, &yard);
+        let shared_cargo = flag_is_on(env.get(names::SHARED_CARGO));
+        let shared = shared_cargo
+            && matches!(sub.as_str(), "build" | "b")
+            && profile == "dev"
+            && targets.is_empty()
+            && !self.flags.uncached
+            && !ctx.knobs.hotedit_off
+            && !ctx.knobs.pool_off
+            && !ctx.knobs.splice_off
+            && env.text(names::DELTA) != Some("0")
+            && crate::hotedit::patch_route(&host) == Some(crate::hotedit::PatchRoute::Splice)
+            && tree_top.as_ref().is_some_and(|top| top.join("target") == yard);
+        put_switch(&mut env, names::TREE_SHARED, shared);
         let in_git_tree = has_git_ancestor(tree_top.as_deref().unwrap_or(&ctx.cwd))
             || (tree_top.as_deref() != Some(ctx.cwd.as_path()) && has_git_ancestor(&ctx.cwd))
             || ctx_configs
@@ -1153,6 +1166,7 @@ impl BuildErrand<'_> {
         let fast_edit_eligible = (matches!(sub.as_str(), "build" | "b")
             || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
             && !self.flags.uncached
+            && (!shared_cargo || shared)
             && crate::hotedit::fast_edit_applies(&plan);
         if layers.is_none() && fast_edit_eligible && plan.depot.is_some() {
             layers = Some(match raw_facts.discovered_for(&ctx.cwd) {
@@ -1203,7 +1217,8 @@ impl BuildErrand<'_> {
         // Fast whole-tree replay runs BEFORE scanning `build/` for cold-shelf detection,
         // creating a session directory, sweeping tmp leftovers, querying host battery/seat
         // load, opening the seat board, or setting up native C/C++ alias symlinks / ccache.
-        let replay_enabled = wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
+        // Whole-tree replay cannot validate inputs under an external shared build directory.
+        let replay_enabled = !shared_cargo && wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
         let mut early_cast_planned = false;
         let mut early_cast_env: Option<Vec<(OsString, OsString)>> = None;
         let mut replay_env_path: Option<Option<OsString>> = None;
@@ -1281,7 +1296,9 @@ impl BuildErrand<'_> {
 
         // Deferred until early replay misses so warm replays skip the `build/` scan.
         let shelf_exists = plan.shelf.is_dir();
-        let cold = !shelf_exists || shelf_is_cold_existing(&plan.yard, &plan.shelf);
+        // In shared mode Cargo keeps its fingerprints outside the checkout.
+        let private_shelf = shared && plan.shelf.join(crate::hotedit::shared::PRIVATE_ROOT).is_dir();
+        let cold = !shelf_exists || (!private_shelf && shelf_is_cold_existing(&plan.yard, &plan.shelf));
         let need_incremental_check = cold
             && !knobs.cold_incremental
             && plan.env.get(names::CARGO_INCREMENTAL).is_none()

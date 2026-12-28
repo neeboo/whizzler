@@ -1,3 +1,8 @@
+> **Fork feature · shared Cargo**
+> This branch adds opt-in fast edits for huacnlee/cargo on top of v1.0.5.
+> See [setup, supported builds and isolation tests](docs/shared-cargo.md).
+> The upstream release downloads below do not include these changes.
+
 > [!NOTE]
 > **[We’re still in Beta]**
 > In `v1.0.5`, Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 stdarch intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** (including `ring`, `rustls`, `wasmtime`, `polars-sql`, `gemm`, `opendal`, `tiny-skia`, `wide`, and `fearless_simd`). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.

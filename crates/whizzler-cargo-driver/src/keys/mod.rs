@@ -152,6 +152,9 @@ pub fn setup_print(facts: &SetupFacts<'_>) -> String {
     keyer.field("macro-opt", facts.macro_opt.unwrap_or("-"));
     keyer.field("tier", facts.tier.unwrap_or("-"));
     keyer.field("relocate", flag(facts.relocate));
+    if facts.env.get(names::TREE_SHARED).is_some() {
+        keyer.field("shared-cargo", "private-baseline/1");
+    }
     for (name, value) in setup_shaping_env(facts.env) {
         keyer.field("env", name);
         keyer.field("value", value);

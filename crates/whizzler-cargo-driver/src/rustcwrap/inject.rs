@@ -256,7 +256,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             target,
             host,
             // §2.5: never build scripts; LLVM units have no deltas to patch in.
-            dev_exe: plugin_unit && !line.is_setup_script() && line.opt_level().is_none_or(|o| o == "0"),
+            dev_exe: plugin_unit && !line.is_setup_script() && line.opt_level().is_none_or(|o| o == "0")
+                && (!wz_runtime::conductor::env_registry::flag_is_on(base.get(names::SHARED_CARGO))
+                    || crate::hotedit::shared::private_unit(line, base)),
             user_linker: line.user_linker(),
             opt: line.opt_level().is_some_and(|o| o != "0"),
             stripped: line.knob("strip").is_some_and(|s| s != "none"),

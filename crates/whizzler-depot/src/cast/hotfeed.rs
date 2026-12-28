@@ -97,6 +97,23 @@ pub struct ListedUnit {
     pub dep_info: Option<PathBuf>,
 }
 
+impl ListedUnit {
+    /// Read rustc's environment dependencies for this unit, including registry
+    /// units whose dep-info is not normally looked up by `listed_units`. For an
+    /// uplifted binary use `read_deps_env_at` with the recipe's rustc dep-info.
+    pub fn read_deps_env(&self) -> Result<BTreeSet<String>, String> {
+        let path = self.dep_info.clone()
+            .or_else(|| dep_info_beside(self.executable.as_deref(), &self.filenames))
+            .ok_or_else(|| format!("no dep-info for {}", self.name))?;
+        Self::read_deps_env_at(&path)
+    }
+
+    /// Read the environment from a specific compiler dep-info file.
+    pub fn read_deps_env_at(path: &Path) -> Result<BTreeSet<String>, String> {
+        super::inputs::dep_info_env_names(path)
+    }
+}
+
 fn role_of(kinds: &[&str], test: bool) -> UnitRole {
     let has = |k: &str| kinds.contains(&k);
     if has("custom-build") {
@@ -242,6 +259,48 @@ mod tests {
         assert_eq!(units[3].role, UnitRole::Harness, "a library's unit tests are a harness");
         assert_eq!(dep_info_inputs(&deps.join("core_lib-1a.d")).unwrap(), vec!["src/lib.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_dep_info_requires_every_local_and_registry_unit() {
+        let dir = scratch("shared-dep-env");
+        let shared = dir.join("targets/shared-deps/debug/build/ahash/99527ba0c2e58b3b/out");
+        let project = dir.join("targets/my-probe-a4fcdbd2/debug/build/my-dependency/4f927947f03249d2/out");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let registry = shared.join("ahash-99527ba0c2e58b3b.d");
+        let build = project.join("build_script_build.d");
+        let bin = project.join("my_probe.d");
+        std::fs::write(&registry, "lib: src/lib.rs\n# env-dep:LIB_ENV=value\r\n# env-dep:CARGO_HOME=internal\n").unwrap();
+        std::fs::write(&build, "build: build.rs\n# env-dep:COMPILER_ENV\n# env-dep:__WHIZZLER_SKIP\n").unwrap();
+        std::fs::write(&bin, "app: src/main.rs\n# env-dep:BINARY_ENV\n").unwrap();
+        let lines = [
+            serde_json::json!({"reason": "compiler-artifact", "package_id": "registry+https://x#ahash@1.0.0",
+                "manifest_path": dir.join("registry/ahash/Cargo.toml"), "target": {"kind": ["lib"], "name": "ahash"},
+                "filenames": [shared.join("libahash-99527ba0c2e58b3b.rlib")]}),
+            serde_json::json!({"reason": "compiler-artifact", "package_id": "path+file:///w/dependency#0.1.0",
+                "manifest_path": dir.join("dependency/Cargo.toml"), "target": {"kind": ["custom-build"], "name": "build-script-build"},
+                "filenames": [project.join("build_script_build")]}),
+        ];
+        let listing = lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let units = listed_units(listing.as_bytes());
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].dep_info, None, "default listing must stay lazy for registry units");
+        assert_eq!(units[0].read_deps_env().unwrap(), BTreeSet::from(["LIB_ENV".into()]));
+        assert_eq!(units[1].read_deps_env().unwrap(), BTreeSet::from(["COMPILER_ENV".into()]));
+        assert_eq!(ListedUnit::read_deps_env_at(&bin).unwrap(), BTreeSet::from(["BINARY_ENV".into()]));
+        std::fs::remove_file(&registry).unwrap();
+        assert!(units.iter().map(ListedUnit::read_deps_env).collect::<Result<Vec<_>, _>>().is_err());
+        std::fs::write(&build, "").unwrap();
+        assert!(units[1].read_deps_env().is_err());
+        std::fs::remove_file(&build).unwrap();
+        assert!(units[1].read_deps_env().is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&bin, &build).unwrap();
+            assert!(units[1].read_deps_env().is_err());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

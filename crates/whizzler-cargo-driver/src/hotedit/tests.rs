@@ -1822,7 +1822,7 @@ fn source_stamp_and_macro_digest_single_read_matches_two_step() {
     // Macro-defining `.rs`: matches separate stamp hash + macro digest.
     let meta = std::fs::metadata(&macro_rs).unwrap();
     let modified = meta.modified().unwrap();
-    let (stamp, macro_digest) = source_stamp_and_macro_digest(&macro_rs, &meta, modified).unwrap();
+    let (stamp, macro_digest) = source_stamp_and_guarded_digest(&macro_rs, &meta, modified, false).unwrap();
     let expected_stamp = source_stamp_from_meta(&macro_rs, &meta, modified, None).unwrap();
     assert_eq!(stamp, expected_stamp);
     assert_eq!(macro_digest, modweb::macro_definitions_digest(macro_src).unwrap());
@@ -1831,27 +1831,27 @@ fn source_stamp_and_macro_digest_single_read_matches_two_step() {
     // Plain `.rs`: matches stamp hash and produces no macro digest.
     let meta = std::fs::metadata(&plain_rs).unwrap();
     let modified = meta.modified().unwrap();
-    let (stamp, macro_digest) = source_stamp_and_macro_digest(&plain_rs, &meta, modified).unwrap();
+    let (stamp, macro_digest) = source_stamp_and_guarded_digest(&plain_rs, &meta, modified, false).unwrap();
     assert_eq!(stamp, source_stamp_from_meta(&plain_rs, &meta, modified, None).unwrap());
     assert_eq!(macro_digest, None);
 
     // Invalid UTF-8 `.rs`: still hashes raw bytes and skips macro digest cleanly.
     let meta = std::fs::metadata(&invalid_utf8_rs).unwrap();
     let modified = meta.modified().unwrap();
-    let (stamp, macro_digest) = source_stamp_and_macro_digest(&invalid_utf8_rs, &meta, modified).unwrap();
+    let (stamp, macro_digest) = source_stamp_and_guarded_digest(&invalid_utf8_rs, &meta, modified, false).unwrap();
     assert_eq!(stamp, source_stamp_from_meta(&invalid_utf8_rs, &meta, modified, None).unwrap());
     assert_eq!(macro_digest, None);
 
     // Non-`.rs`: keeps `source_stamp_from_meta` path and produces no macro digest.
     let meta = std::fs::metadata(&data_txt).unwrap();
     let modified = meta.modified().unwrap();
-    let (stamp, macro_digest) = source_stamp_and_macro_digest(&data_txt, &meta, modified).unwrap();
+    let (stamp, macro_digest) = source_stamp_and_guarded_digest(&data_txt, &meta, modified, false).unwrap();
     assert_eq!(stamp, source_stamp_from_meta(&data_txt, &meta, modified, None).unwrap());
     assert_eq!(macro_digest, None);
 
     // Removed `.rs` file: returns stamp with `content_hash == None` and no macro digest.
     let gone_rs = dir.join("gone.rs");
-    let (stamp, macro_digest) = source_stamp_and_macro_digest(&gone_rs, &meta, modified).unwrap();
+    let (stamp, macro_digest) = source_stamp_and_guarded_digest(&gone_rs, &meta, modified, false).unwrap();
     assert_eq!(stamp.content_hash, None);
     assert_eq!(macro_digest, None);
 

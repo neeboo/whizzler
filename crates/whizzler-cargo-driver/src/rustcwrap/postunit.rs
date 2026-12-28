@@ -160,6 +160,10 @@ fn is_trivial_build_script(job: &UnitJob<'_>) -> bool {
 
 /// Wraps a freshly linked build-script binary with the depot's shim (Unix, depot present).
 pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
+    // Other checkouts may reuse this build script without Whizzler.
+    if wz_runtime::conductor::env_registry::flag_is_on(job.base_env.get(names::SHARED_CARGO)) {
+        return;
+    }
     if !cfg!(unix) || !job.line.is_setup_script() || !job.line.links_artifact() {
         return;
     }

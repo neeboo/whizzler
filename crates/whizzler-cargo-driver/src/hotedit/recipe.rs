@@ -280,8 +280,8 @@ pub struct Recipe {
     pub rlib_stamp: String,
     pub abi_stamp: String,
     pub env_deps: Vec<(String, Option<String>)>,
-    /// Structural digests of `macro_rules!` / `macro` definitions in baseline `.rs`
-    /// sources that define macros (empty for crates without macro definitions).
+    /// Structural digests of macro definitions in baseline sources. Shared
+    /// builds additionally include async functions in this preflight guard.
     pub macro_hashes: BTreeMap<PathBuf, u64>,
 }
 

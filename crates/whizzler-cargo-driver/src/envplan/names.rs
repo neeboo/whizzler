@@ -18,6 +18,7 @@ pub const POOL_COLD: &str = "WHIZZLER_POOL_COLD";
 pub const DELTA_BASELINE: &str = "WHIZZLER_DELTA_BASELINE";
 pub const HOTEDIT_OFF: &str = "WHIZZLER_HOTEDIT_OFF";
 pub const HOTEDIT_EXPLAIN: &str = "WHIZZLER_HOTEDIT_EXPLAIN";
+pub const SHARED_CARGO: &str = "WHIZZLER_SHARED_CARGO";
 pub const HOTEDIT_PRUNE_OFF: &str = "WHIZZLER_HOTEDIT_PRUNE_OFF";
 pub const SPLICE_OFF: &str = "WHIZZLER_SPLICE_OFF";
 pub const SPLICE_REPORT: &str = "WHIZZLER_SPLICE_REPORT";
@@ -122,6 +123,7 @@ pub const TREE_FRESH: &str = "__WHIZZLER_TREE_FRESH";
 pub const TREE_COLD: &str = "__WHIZZLER_TREE_COLD";
 /// The resolved target dir of the build (templating and the leak scan of the wrapper).
 pub const TREE_YARD: &str = "__WHIZZLER_TREE_YARD";
+pub const TREE_SHARED: &str = "__WHIZZLER_TREE_SHARED";
 pub const DOC_TOOL: &str = "__WHIZZLER_DOC_TOOL";
 pub const DOC_CODEGEN: &str = "__WHIZZLER_DOC_CODEGEN";
 pub const SLOT_DIR: &str = "__WHIZZLER_SLOT_DIR";
@@ -273,6 +275,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(POOL_COLD, "off", "Route cold builds through the whizzlerd pool instead of direct rustc"),
     knob(HOTEDIT_OFF, "off", "Never skip Cargo for a fast edit"),
     knob(HOTEDIT_EXPLAIN, "off", "Explain fast-edit hits and misses"),
+    knob(SHARED_CARGO, "off", "Keep fast-edit baselines local with huacnlee/cargo shared builds"),
     knob(HOTEDIT_PRUNE_OFF, "off", "Compile whole bodies in fast-edit compiles"),
     knob(SPLICE_OFF, "off", "Always run the real linker (also disables fast edit on x86-64)"),
     knob(SPLICE_REPORT, "off", "Print a Patch-linked line for every patched link"),

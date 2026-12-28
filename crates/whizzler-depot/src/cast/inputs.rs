@@ -510,6 +510,19 @@ pub(crate) fn gather_seen_with_seeds(
     Ok((seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect(), seeds))
 }
 
+/// Scan one rustc dep-info file outside the profile, with the same filtering
+/// and read limit as the ordinary profile walk.
+pub(super) fn dep_info_env_names(path: &Path) -> Result<BTreeSet<String>, String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(format!("{} is not a nonempty regular file", path.display()));
+    }
+    let mut names = BTreeSet::new();
+    let env = memchr::memmem::Finder::new(ENV_DEP_BYTES);
+    let rerun = memchr::memmem::Finder::new(RERUN_ENV_NEEDLE);
+    scan_env_file(path, true, &env, &rerun, &mut names)?;
+    Ok(names)
+}
+
 fn scan_env_file(
     path: &Path,
     is_dep_info: bool,
