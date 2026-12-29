@@ -4,29 +4,50 @@ This branch builds on Whizzler v1.0.5. It lets two worktrees share completed
 Cargo builds while each worktree keeps a private baseline for fast edits.
 The switch defaults to off. The upstream v1.0.5 binary lacks this feature.
 
+## Build this fork
+
+Tested on Apple Silicon macOS with [huacnlee/cargo](https://github.com/huacnlee/cargo)
+0.103.0-6 (50f80389b) and `nightly-2026-11-13`. Install the shared Cargo
+executable separately. The commands below use Rustup's standard Cargo to
+build Whizzler, so you can leave your usual Cargo executable in place.
+
+From the root of `feat/shared-cargo-hotedit`, run the following in Bash or Zsh.
+The installation goes into `~/.whizzler-shared`. The last install step puts
+the native compiler helper next to the driver.
+
+```bash
+rustup toolchain install nightly-2026-11-13 -c rustc-dev -c llvm-tools -c rust-src
+export RUSTUP_TOOLCHAIN=nightly-2026-11-13
+export WHIZZLER_HOME="$HOME/.whizzler-shared"
+export PATH="$WHIZZLER_HOME/bin:$PATH"
+CARGO_BIN="$(rustup which --toolchain "$RUSTUP_TOOLCHAIN" cargo)"
+"$CARGO_BIN" build --locked --release -p whizzler-conductor -p whizzler-cc
+"$CARGO_BIN" build --locked --release --manifest-path v2/crates/wz-mir/Cargo.toml \
+  --lib --bin whizzlerd-v2
+mir=v2/crates/wz-mir/target/release
+target/release/whizzler kit deploy --toolchain "$RUSTUP_TOOLCHAIN" \
+  --plugin "$mir/librustc_codegen_whizzler_v2.dylib" --whizzlerd "$mir/whizzlerd-v2"
+install -m 755 target/release/whizzler-cc "$WHIZZLER_HOME/bin/whizzler-cc"
+"$WHIZZLER_HOME/bin/whizzler" --version
+```
+
 ## Run
 
-Tested on Apple Silicon macOS with `huacnlee/cargo` 0.103.0-6 (50f80389b)
-and `nightly-2026-11-13`. Build the driver, companion tools, daemon and
-codegen backend from **this checkout** using the pinned nightly as described
-in [the repository instructions](../AGENTS.md). Keep them in a separate
-Whizzler installation. Use the actual shared Cargo executable, with a normal
-per-worktree `target/` and the same `CARGO_HOME` for all worktrees.
+In a project with a binary target, set `WHIZZLER_PIN_CARGO` to the absolute
+path of the huacnlee/cargo executable. Use one shared `CARGO_HOME` and the
+default local `target/` in each worktree. Replace `my-app` with your package
+name. These exports affect only the current shell.
 
-```sh
-# In an application checkout, in a subshell.
-(
-  export WHIZZLER_HOME=/absolute/path/to/this-fork
-  export RUSTUP_TOOLCHAIN=nightly-2026-11-13
-  export WHIZZLER_PIN_CARGO=/absolute/path/to/huacnlee/cargo
-  export WHIZZLER_SHARED_CARGO=1
-  export WHIZZLER_HOTEDIT_EXPLAIN=1
-  # Optional for repeated edits in larger libraries. Measure the first edit too.
-  export WHIZZLER_COLD_INCREMENTAL=1 WHIZZLER_HOTEDIT_PRUNE_OFF=1
-  "$WHIZZLER_HOME/bin/whizzler" build -p my-app
-  # Change a synchronous function body, then repeat the same command.
-  "$WHIZZLER_HOME/bin/whizzler" build -p my-app
-)
+```bash
+export WHIZZLER_HOME="$HOME/.whizzler-shared"
+export RUSTUP_TOOLCHAIN=nightly-2026-11-13
+export WHIZZLER_PIN_CARGO="$HOME/.cargo/bin/cargo"
+export WHIZZLER_SHARED_CARGO=1 WHIZZLER_HOTEDIT_EXPLAIN=1
+# Optional for repeat edits in larger libraries. Both were on in the README timings.
+export WHIZZLER_COLD_INCREMENTAL=1 WHIZZLER_HOTEDIT_PRUNE_OFF=1
+"$WHIZZLER_HOME/bin/whizzler" build -p my-app
+# Change a synchronous function body, then repeat the same command.
+"$WHIZZLER_HOME/bin/whizzler" build -p my-app
 ```
 
 A `Fast-patched` message indicates a private edit. Run the resulting executable
@@ -56,13 +77,29 @@ first-edit latency for faster repeat edits on the tested workspace.
   Use the usual Cargo command for workflows where this is faster.
 * Never point two worktrees at the same local `target/`. To leave this mode,
   stop the private pool with `"$WHIZZLER_HOME/bin/whizzler" pool shutdown`
-  and return to the original Cargo invocation. No global wrapper is required.
+  and open a fresh shell for your usual Cargo and Rustup settings.
+
+## What the timings cover
+
+The README reports wall time for development builds of a Rust simulation
+workspace on an M1 Max. Each edit series includes its first edit. The
+benchmark ran the executable after every build and checked the simulated
+world and the changed value. Execution time is excluded. A separate server
+workload changed an async HTTP handler. The shared Cargo baseline used Rust
+1.99.0. Both Whizzler runs used the same pinned nightly. The fork patched
+15 of 15 synchronous changes, compared with 0 of 15 for upstream v1.0.5
+paired with shared Cargo. Three fresh worktrees reused the original binary.
+
+These local development results do not establish release performance.
+The upstream absolute-time gate failed on this host for seven vector
+kernels, BFS, Levenshtein and a cold Helix build. Unmodified v1.0.5 also
+exceeded the BFS, Levenshtein and Helix time limits on the same machine.
 
 ## Reproduce the isolation checks
 
 From this repository, with the same pinned toolchain and installation, run
 
-```sh
+```bash
 for test in scripts/test_shared_cargo{,_multi,_inputs}.py; do
   python3 "$test" --whizzler "$WHIZZLER_HOME/bin/whizzler" \
     --cargo "$WHIZZLER_PIN_CARGO" || exit 1
