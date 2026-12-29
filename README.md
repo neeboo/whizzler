@@ -1,3 +1,51 @@
+# Whizzler × 共享 Cargo
+
+多个 Git 工作树可以复用完整的构建产物。修改一个函数时，Whizzler 只给当前工作树的程序打补丁。
+
+[English setup guide](https://github.com/neeboo/whizzler/blob/feat/shared-cargo-hotedit/docs/shared-cargo.md) · [上游 Whizzler](https://github.com/WhizzleWhizzle/whizzler)
+
+**共享 Cargo 的代码在 [`feat/shared-cargo-hotedit`](https://github.com/neeboo/whizzler/tree/feat/shared-cargo-hotedit)**，基于上游 `v1.0.5`。`main` 保留上游预览版代码。
+
+## 这个 fork 改了什么
+
+两个工作树从同一个提交开始。你在 A 里把函数返回值从 `11` 改成 `12`，再到 B 里构建。B 仍然输出 `11`，并且可以直接复用原来的程序。
+
+- **跨工作树复用。** [huacnlee/cargo](https://github.com/huacnlee/cargo) 按内容复用完整构建。各工作树共用 `CARGO_HOME`，保留各自的 `target/`。
+- **补丁留在本地。** Whizzler 把链接和增量编译所需的文件放在各自的 `target/debug/build/.wz-shared/`。A 的快速补丁只更新 A 的程序。
+- **输入改变时重新校验。** 跟踪 `build.rs` 监听的文件、环境变量和编译器依赖记录，区分空值和未设置。如果普通 Cargo 覆盖了程序，或函数签名发生变化，Whizzler 会重新构建。
+
+## 获取兼容版
+
+```bash
+git clone --branch feat/shared-cargo-hotedit --single-branch https://github.com/neeboo/whizzler.git
+cd whizzler
+```
+
+按[源码安装指南](https://github.com/neeboo/whizzler/blob/feat/shared-cargo-hotedit/docs/shared-cargo.md#build-this-fork)构建，用 `WHIZZLER_PIN_CARGO` 指定 huacnlee/cargo 的路径，然后设置 `WHIZZLER_SHARED_CARGO=1`。在项目中运行 `whizzler build`，修改普通函数后再构建。看到 `Fast-patched` 就表示补丁生效。
+
+## 哪些改动更快
+
+在 Apple M1 Max 上分别修改入口、模拟库和协议库的普通函数，每处改 5 次。搭配共享 Cargo 时，原版 Whizzler 命中 **0/15** 次快速补丁，本 fork 命中 **15/15** 次。三个新工作树复用了同一个可执行文件，没有重编任何 crate。
+
+| 构建场景 | 共享 Cargo | 原版 Whizzler + 共享 Cargo | 本 fork + 共享 Cargo |
+|---|---:|---:|---:|
+| 无代码改动 | 181 ms | 199 ms | **42 ms** |
+| 改入口函数 | 342 ms | 370 ms | **72 ms** |
+| 改模拟库函数 | 886 ms | 1,591 ms | **313 ms** |
+| 改协议库函数 | 1,382 ms | 2,310 ms | **385 ms** |
+| 新工作树首次构建 | **184 ms** | 223 ms | 351 ms |
+| 改服务端异步函数 | **1,939 ms** | 2,881 ms | 2,881 ms |
+
+每项取 5 次构建的中位数，新工作树取 3 次。单用共享 Cargo 的对照组使用 Rust 1.99.0，两组 Whizzler 都使用 `nightly-2026-11-13`。第一次改模拟库用了 1.37 秒，后四次均在 0.32 秒内。频繁新建工作树或修改异步函数时，普通 Cargo 在这组测试里更快。
+
+> 目前仅在 Apple Silicon macOS 上验证了本机开发构建。功能回归通过，上游的部分绝对耗时指标仍未达标。[测试方法与适用范围](https://github.com/neeboo/whizzler/blob/feat/shared-cargo-hotedit/docs/shared-cargo.md)
+
+---
+
+## 上游 Whizzler 说明
+
+下方保留上游的安装说明和性能数据。上游发行包不含以上共享 Cargo 改动。
+
 > [!NOTE]
 > **[We’re still in Beta]**
 > **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
